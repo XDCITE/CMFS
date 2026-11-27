@@ -1,69 +1,69 @@
+"""
+EMA vector quantizer (paper Sec. 3.2, Eq. 3; Sec. 4.2: K=1024, d=256, EMA decay 0.9, commitment 0.5).
+
+Besides the usual hard quantization, it exposes `soft_assign` that builds the SIB
+reference distribution  q_VQ(c=k | x_0) = Softmax_k( -‖z_e − e_k‖²₂ / τ_q )   (Eq. 6).
+"""
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 
 class CNN_VectorQuantizer(nn.Module):
-    def __init__(self, embedding_dim, num_embeddings, commitment_cost, decay =0.99, epsilon=1e-5):
+    def __init__(self, embedding_dim=256, num_embeddings=1024, commitment_cost=0.5,
+                 decay=0.9, epsilon=1e-5):
         super().__init__()
-        self._embedding_dim = embedding_dim
-        self._num_embeddings = num_embeddings
+        self.embedding_dim = embedding_dim
+        self.num_embeddings = num_embeddings
+        self.commitment_cost = commitment_cost
+        self.decay = decay
+        self.epsilon = epsilon
 
-        self._embedding = nn.Embedding(self._num_embeddings, self._embedding_dim)
-        nn.init.kaiming_uniform_(self._embedding.weight)
-        #self._embedding.weight.data.uniform_(-1/num_embeddings, 1/num_embeddings)
-        self._commitment_cost = commitment_cost
+        embed = torch.randn(num_embeddings, embedding_dim)
+        self.register_buffer("embedding", embed)                 # codebook E = {e_k}, updated by EMA only
+        self.register_buffer("ema_cluster_size", torch.zeros(num_embeddings))
+        self.register_buffer("ema_w", embed.clone())
+        self.frozen = False                                      # set True after VQ-VAE adaptation
 
-        self.register_buffer('_ema_cluster_size', torch.zeros(num_embeddings ))
-        self.register_buffer('_ema_w', torch.zeros(num_embeddings , embedding_dim))
-        self._ema_w.data.uniform_(-1/num_embeddings, 1/num_embeddings)
+    # ------------------------------------------------------------------ #
+    def squared_distances(self, z_e: torch.Tensor) -> torch.Tensor:
+        """z_e [B,d,H,W] -> ‖z_e^(h,w) − e_k‖² as [B,K,H,W]."""
+        B, d, H, W = z_e.shape
+        flat = z_e.permute(0, 2, 3, 1).reshape(-1, d)            # [BHW, d]
+        dist = (flat.pow(2).sum(1, keepdim=True)
+                - 2.0 * flat @ self.embedding.t()
+                + self.embedding.pow(2).sum(1)[None])            # [BHW, K]
+        return dist.clamp_min_(0).view(B, H, W, -1).permute(0, 3, 1, 2)
 
-        self._decay = decay
-        self._epsilon = epsilon
+    @torch.no_grad()
+    def soft_assign(self, z_e: torch.Tensor, tau: float = 0.1):
+        """
+        Returns
+            q_vq    : [B,K,H,W]  soft reference distribution (Eq. 6), stop-gradient
+            log_q   : [B,K,H,W]  its log (exact, via log_softmax)
+            indices : [B,H,W]    hard token map ĉ = argmin_k ‖z_e − e_k‖ (Eq. 3)
+        """
+        logits = -self.squared_distances(z_e) / tau
+        log_q = F.log_softmax(logits, dim=1)
+        return log_q.exp(), log_q, logits.argmax(dim=1)
 
-    def forward(self, x):
-        x = x.permute(0, 2, 3, 1).contiguous()  # (B, H, W, C)
-        flat_input = x.view(-1, self._embedding_dim)  # (B*H*W, C)
-        input_shape = x.shape  # (B, H, W, C)
-        encoding_indices = self.get_code_indices(flat_input)  # (B*H*W)
+    # ------------------------------------------------------------------ #
+    def forward(self, z_e: torch.Tensor):
+        """Hard quantization with straight-through estimator + commitment loss (VQ-VAE training)."""
+        dist = self.squared_distances(z_e)
+        indices = dist.argmin(dim=1)                             # [B,H,W]
+        z_q = F.embedding(indices, self.embedding).permute(0, 3, 1, 2).contiguous()
 
-        encodings = torch.zeros(encoding_indices.shape[0], self._num_embeddings, device=x.device)
-        encodings.scatter_(1, encoding_indices.view(-1, 1), 1)
-        quantized = torch.matmul(encodings, self._embedding.weight).view(input_shape)  # (B, H, W, C)
-        encoding_indices = encoding_indices.view(input_shape[0], input_shape[1], input_shape[2])  # (B, H, W)
-        if not self.training:
-            quantized = quantized.permute(0, 3, 1, 2).contiguous()  # (B, C, H, W)
-            return quantized, encoding_indices
-
-        if self.training:
+        if self.training and not self.frozen:
             with torch.no_grad():
-                self._ema_cluster_size.mul_(self._decay).add_((1 - self._decay) * encodings.sum(0))
-                n = self._ema_cluster_size.sum()
-                self._ema_cluster_size.data = (
-                        (self._ema_cluster_size + self._epsilon) /
-                        (n + self._num_embeddings * self._epsilon) * n
-                )
-                self._ema_cluster_size.data = torch.clamp(self._ema_cluster_size, min=1e-8)  # Clamp the minimum to 1e-8
-                dw = torch.matmul(encodings.t(), flat_input)
-                self._ema_w.mul_(self._decay).add_((1 - self._decay) * dw)
-                self._embedding.weight.data.copy_(self._ema_w / (self._ema_cluster_size.unsqueeze(1) + 1e-8))  # Add 1e-8 to avoid division by zero
-                del dw, encodings  # Release temporary tensors
+                onehot = F.one_hot(indices.reshape(-1), self.num_embeddings).type_as(z_e)   # [BHW,K]
+                flat = z_e.permute(0, 2, 3, 1).reshape(-1, self.embedding_dim)
+                self.ema_cluster_size.mul_(self.decay).add_(onehot.sum(0), alpha=1 - self.decay)
+                n = self.ema_cluster_size.sum()
+                cluster = (self.ema_cluster_size + self.epsilon) / (n + self.num_embeddings * self.epsilon) * n
+                self.ema_w.mul_(self.decay).add_(onehot.t() @ flat, alpha=1 - self.decay)
+                self.embedding.copy_(self.ema_w / cluster.unsqueeze(1))
 
-        e_latent_loss = F.mse_loss(quantized.detach(), x)
-        loss = self._commitment_cost * e_latent_loss
-
-        quantized = x + (quantized - x).detach()
-        quantized = quantized.permute(0, 3, 1, 2).contiguous()
-        return quantized, loss
-
-    def get_code_indices(self, flat_x):
-        distances = (
-                torch.sum(flat_x ** 2, dim=1, keepdim=True) +
-                torch.sum(self._embedding.weight ** 2, dim=1) -
-                2. * torch.matmul(flat_x, self._embedding.weight.t())
-        )
-        encoding_indices = torch.argmin(distances, dim=1)
-        return encoding_indices
-
-    def quantize(self, encoding_indices):
-        return self._embedding(encoding_indices)
+        commit_loss = self.commitment_cost * F.mse_loss(z_e, z_q.detach())
+        z_q = z_e + (z_q - z_e).detach()                         # straight-through
+        return z_q, commit_loss, indices

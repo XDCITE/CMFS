@@ -1,158 +1,127 @@
-### Python Lib.
+"""
+Entry point.
+
+  # check shapes / parameter counts (no data, no weights)
+  python main.py params
+
+  # Stage 1 training (Full SIB; seeds 42 / 123 / 3407)
+  torchrun --nproc_per_node 8 main.py train --seed 42 \
+      --hr_dirs /data/DIV2K_HR /data/Flickr2K_HR ... --val_lr /data/RealSR_val/LR --val_hr /data/RealSR_val/HR
+
+  # inference: LR folder -> SR folder (4x, 20 DDIM steps, image i uses noise seed 42+i)
+  python main.py infer --ckpt experiments/sib/ckpt/last.pt --input LR_dir --output SR_dir [--center_crop 128]
+
+  # paired evaluation (Y-PSNR / Y-SSIM / RGB-LPIPS)
+  python main.py test --ckpt ... --lr_dir ... --hr_dir ...
+"""
+import argparse
 import os
-import sys
-### PyTorch Lib.
+
 import torch
-import torch.nn as nn
-### Multi-GPU Lib.
-import torch.multiprocessing as mp
-import torch.distributed as dist
-### Custom Lib.
-from train import DiffTrainer
-from model.model import UNet
 
-if __name__ == '__main__':
-    ### Train and Test Lib.
-    trainer = DiffTrainer()
-    settings = dict()
+from config import get_config
 
-    ### Hyper Parameters
-    settings['steps'] = 2000
-    settings['sample_steps'] = 100
-    settings['epochs'] =10000
-    # settings['iters']=50000
-    settings['lr'] = 1e-5
 
-    ### Basic settings
-    settings['point_path'] = '/pnt_max_mutil'
-    settings['log_path'] = '/log_max_mutil'
-    settings['states_path'] = '/states_max_mutil'
-    settings['model'] = None
-    settings['args'] = ()
-    settings['mgpu'] = False
-    settings['port'] = None
-    settings['addr'] = None
-    settings['user_set_devices'] = None
+def _build_for_inference(ckpt, device):
+    from diffusion import SIBDiffusion
+    from utils import load_checkpoint
+    cfg = get_config()
+    model = SIBDiffusion(cfg, with_training_branches=False).to(device)   # U-Net + LR-VGG only
+    load_checkpoint(ckpt, model, map_location=device)
+    return model.eval()
 
-    ### User settings
-    resume = '-r' in sys.argv
-    check_param = '-s' in sys.argv
-    test = '-t' in sys.argv
-    inference = '-f' in sys.argv
 
-    if '-v' in sys.argv:
-        idx = sys.argv.index('-v')
-        settings['point_path'] += '_' + sys.argv[idx + 1]
-        settings['log_path'] += '_' + sys.argv[idx + 1]
-        settings['states_path'] += '_' + sys.argv[idx + 1]
+def cmd_params(_):
+    import subprocess
+    import sys
+    subprocess.run([sys.executable, os.path.join(os.path.dirname(__file__), "scripts", "check_model.py")])
 
-    if '-mgpu' in sys.argv:
-        devices = []
-        idx = sys.argv.index('-mgpu') + 1
-        while idx < len(sys.argv) and '-' not in sys.argv[idx]:
-            d = int(sys.argv[idx])
-            devices.append(d)
-            idx += 1
-        # DDP settings
-        settings['mgpu'] = True
-        settings['port'] = 8887
-        settings['addr'] = '127.0.0.1'
-        settings['user_set_devices'] = sorted(devices) if len(device) > 0 else None
 
-    if '-m' in sys.argv:
-        idx = sys.argv.index('-m')
-        model_name = sys.argv[idx + 1]
-        if model_name == "UNet":
-            settings['model'] = UNet
-        elif model_name == "vqvae":
-            settings['model'] = VQVAE
-        else:
-            raise ValueError(f"Unknown model: {model_name}")
-        # update paths
-        settings['log_path'] = os.getcwd() + '/' + model_name + settings['log_path']
-        settings['point_path'] = os.getcwd() + '/' + model_name + settings['point_path']
-        settings['states_path'] = os.getcwd() + '/' + model_name + settings['states_path']
+def cmd_train(a):
+    from train import SIBTrainer
+    cfg = get_config()
+    cfg.train.seed = a.seed
+    if a.iters:
+        cfg.train.total_iters = a.iters
+    cfg.train.out_dir = a.out or f"experiments/sib_seed{a.seed}"
+    cfg.data.train_hr_dirs = tuple(a.hr_dirs)
+    cfg.data.train_lr_dirs = tuple(a.lr_dirs or ())
+    cfg.data.val_lr_dir, cfg.data.val_hr_dir = a.val_lr or "", a.val_hr or ""
+    if a.vq_ckpt:
+        cfg.vq.ckpt_path = a.vq_ckpt
+    SIBTrainer(cfg, resume=a.resume).train()
 
-    if '-a' in sys.argv:
-        idx = sys.argv.index('-a') + 1
-        args = []
-        while idx < len(sys.argv) and '-' not in sys.argv[idx]:
-            a = int(sys.argv[idx])
-            args.append(a)
-            idx += 1
-        settings['args'] = (*args,)
 
-    if '-l' in sys.argv:
-        idx = sys.argv.index('-l')
-        settings['lr'] = float(sys.argv[idx + 1])
+@torch.no_grad()
+def cmd_infer(a):
+    import torchvision.transforms.functional as TF
+    from data import SRUnpairedDataset, upsample_lr
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    model = _build_for_inference(a.ckpt, dev)
+    ds = SRUnpairedDataset(a.input)
+    os.makedirs(a.output, exist_ok=True)
+    for i in range(len(ds)):
+        s = ds[i]
+        lr = s["lr"]
+        if a.center_crop:
+            lr = TF.center_crop(lr, [a.center_crop, a.center_crop])
+        lr = lr[None].to(dev)
+        lr_up = upsample_lr(lr, (lr.shape[-2] * 4, lr.shape[-1] * 4))
+        g = torch.Generator(device=dev).manual_seed(42 + i)
+        sr = model.sample(lr_up, generator=g)
+        TF.to_pil_image(sr[0].cpu()).save(os.path.join(a.output, os.path.splitext(s["name"])[0] + ".png"))
+        print(f"[{i + 1}/{len(ds)}] {s['name']}")
 
-    if '-p' in sys.argv:
-        if settings['mgpu']:
-            idx = sys.argv.index('-p')
-            settings['port'] = int(sys.argv[idx + 1])
-        else:
-            raise Exception('error: cannot set a port as multi-gpu is not turned on')
 
-    if '-i' in sys.argv:
-        idx = sys.argv.index('-i')
-        settings['iters'] = int(sys.argv[idx + 1])
+@torch.no_grad()
+def cmd_test(a):
+    from data import SRPairedEvalDataset, upsample_lr
+    from metrics import MetricTracker
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    model = _build_for_inference(a.ckpt, dev)
+    ds = SRPairedEvalDataset(a.lr_dir, a.hr_dir, lr_size=a.center_crop)
+    tracker = MetricTracker(dev, color=a.color)
+    for i in range(len(ds)):
+        s = ds[i]
+        hr = s["hr"][None].to(dev)
+        lr_up = upsample_lr(s["lr"][None].to(dev), hr.shape[-2:])
+        g = torch.Generator(device=dev).manual_seed(42 + i)
+        tracker.update(model.sample(lr_up, generator=g), hr)
+    print(tracker.summary())
 
-    if inference:
-        idx = sys.argv.index('-f')
-        input_img_path = sys.argv[idx + 1]  # Get the input image path
-        output_img_path = sys.argv[idx + 2]  # Get the output image path
 
-        # Run inference on one image and save the result
-        trainer.setup_and_infer(input_img_path, output_img_path)
+def main():
+    ap = argparse.ArgumentParser()
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("params")
 
-    ### define model
-    if settings['model'] == None:
-        print('error: please designate a model')
-        quit()
+    t = sub.add_parser("train")
+    t.add_argument("--seed", type=int, default=42)
+    t.add_argument("--iters", type=int, default=None)
+    t.add_argument("--out", default=None)
+    t.add_argument("--hr_dirs", nargs="+", required=True)
+    t.add_argument("--lr_dirs", nargs="*", default=None)
+    t.add_argument("--val_lr", default=None)
+    t.add_argument("--val_hr", default=None)
+    t.add_argument("--vq_ckpt", default=None)
+    t.add_argument("--resume", default=None)
 
-    ### check parameter num and exit
-    if check_param:
-        net = settings['model']() if settings['args'] == None else settings['model'](*settings['args'])
-        print(sum(p.numel() for p in net.parameters() if p.requires_grad))
-        quit()
+    f = sub.add_parser("infer")
+    f.add_argument("--ckpt", required=True)
+    f.add_argument("--input", required=True)
+    f.add_argument("--output", required=True)
+    f.add_argument("--center_crop", type=int, default=None, help="128 for DRealSR/RealSR; none for RealLR200/RealLQ250")
 
-    ### make log directory
-    if not os.path.exists(settings['log_path']):
-        os.makedirs(settings['log_path'])
+    e = sub.add_parser("test")
+    e.add_argument("--ckpt", required=True)
+    e.add_argument("--lr_dir", required=True)
+    e.add_argument("--hr_dir", required=True)
+    e.add_argument("--center_crop", type=int, default=128)
+    e.add_argument("--color", default="y", choices=["y", "rgb"], help="y: main benchmarks; rgb: validation/self-collected")
 
-    ### make point directory
-    if not os.path.exists(settings['point_path']):
-        os.makedirs(settings['point_path'])
+    a = ap.parse_args()
+    {"params": cmd_params, "train": cmd_train, "infer": cmd_infer, "test": cmd_test}[a.cmd](a)
 
-    ### make activation directory
-    if not os.path.exists(settings['states_path']):
-        os.makedirs(settings['states_path'])
 
-    ### execution
-    if settings['mgpu'] == True:
-        # get device counts
-        by_system = torch.cuda.device_count()
-        by_user = len(settings['user_set_devices']) if settings['user_set_devices'] != None else by_system
-        ngpus_per_node = min(by_user, by_system)
-
-        # train
-        if test == False:
-            mp.spawn(trainer.setup_and_train, nprocs=ngpus_per_node, args=(ngpus_per_node, settings, resume))
-
-        # test
-        mp.spawn(trainer.setup_and_test, nprocs=ngpus_per_node, args=(ngpus_per_node, settings, resume))
-    else:
-        # train
-        if test == False:
-            trainer.setup_and_train(0, ngpus_per_node=1, settings=settings, resume=resume)
-
-        # test
-        trainer.setup_and_test(0, ngpus_per_node=1, settings=settings, resume=resume)
-
-    if inference:
-        idx = sys.argv.index('-f')
-        input_img_path = sys.argv[idx + 1]  # Get the input image path
-        output_img_path = sys.argv[idx + 2]  # Get the output image path
-
-        # Run inference on one image and save the result
-        trainer.setup_and_infer(input_img_path, output_img_path)
+if __name__ == "__main__":
+    main()

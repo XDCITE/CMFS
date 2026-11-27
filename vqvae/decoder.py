@@ -1,43 +1,27 @@
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
+
 from .res import ResidualStack
 
+
 class CNN_Decoder(nn.Module):
-    def __init__(self, in_channels=3, num_hiddens=128, num_residual_layers=4, num_residual_hiddens=64):
+    """Mirror of CNN_Encoder: 32x32x d  ->  512x512x3, output in [-1, 1] (single tanh)."""
+
+    def __init__(self, in_channels=256, num_hiddens=128, num_residual_layers=4,
+                 num_residual_hiddens=64, num_downsamples=4):
         super().__init__()
+        self.conv_in = nn.Conv2d(in_channels, num_hiddens, 3, 1, 1)
+        self.res = ResidualStack(num_hiddens, num_hiddens, num_residual_layers, num_residual_hiddens)
+        ups = []
+        ch = num_hiddens
+        for i in range(num_downsamples):
+            last = i == num_downsamples - 1
+            out = 3 if last else (num_hiddens // 2 if i == num_downsamples - 2 else num_hiddens)
+            ups.append(nn.ConvTranspose2d(ch, out, 4, 2, 1))
+            if not last:
+                ups.append(nn.ReLU(True))
+            ch = out
+        self.up = nn.Sequential(*ups)
 
-        self._conv_1 = nn.Conv2d(in_channels=in_channels,
-                                 out_channels=num_hiddens,
-                                 kernel_size=3,
-                                 stride=1, padding=1)
-
-        self._residual_stack = ResidualStack(in_channels=num_hiddens,
-                                             num_hiddens=num_hiddens,
-                                             num_residual_layers=num_residual_layers,
-                                             num_residual_hiddens=num_residual_hiddens)
-
-        self._conv_trans_1 = nn.ConvTranspose2d(in_channels=num_hiddens,
-                                                out_channels=num_hiddens // 2,
-                                                kernel_size=4,
-                                                stride=2, padding=1)
-
-        self._conv_trans_2 = nn.ConvTranspose2d(in_channels=num_hiddens // 2,
-                                                out_channels=3,
-                                                kernel_size=4,
-                                                stride=2, padding=1)
-
-    def forward(self, inputs):
-        x = self._conv_1(inputs)
-
-        x = self._residual_stack(x)
-
-        x = self._conv_trans_1(x)
-        x = F.relu(x)
-        x = self._conv_trans_2(x)
-
-        # Clamp the input to tanh to avoid numerical instability
-        x = torch.clamp(x, min=-15, max=15)
-        x = torch.tanh(x)
-
-        return x
+    def forward(self, z_q):
+        return torch.tanh(self.up(self.res(self.conv_in(z_q))))

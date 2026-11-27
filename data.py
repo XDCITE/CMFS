@@ -1,177 +1,129 @@
+"""
+Datasets — paper Sec. 4.1 / 4.2.
+
+Training : HR 512x512 crops from the training collection; LR 128x128 synthesized with the
+           Real-ESRGAN pipeline. Two modes:
+             (a) online  : dataset returns HR + Real-ESRGAN kernels, LR is made on GPU (degradation.py)
+             (b) offline : pre-synthesized LR images with identical file names (aligned crops)
+Evaluation (DRealSR / RealSR / val split): 128x128 LR center crop -> 512x512 HR center crop.
+
+Every sample is a dict with tensors in [0,1].  The bicubic 4x upsampling of the LR (x_c↑) is
+done on GPU in the trainer (`upsample_lr`).
+"""
+import os
 import random
-from PIL import Image
-from os import listdir
-from os.path import join
-from vgg_guide import VGGFeatureExtractor
+from typing import Dict, List, Optional, Sequence
+
 import torch
+import torch.nn.functional as F
+import torchvision.transforms.functional as TF
+from PIL import Image
 from torch.utils.data import Dataset
-import torchvision.transforms as transforms
 
-class TrainDataset(Dataset):
-    def __init__(self, img_path, lbl_path, crop_size):
-        super().__init__()
-        self.feature_extractor = VGGFeatureExtractor()  # Add a feature extractor
-        self.tensor = transforms.ToTensor()
-        self.img_names = sorted([name for name in listdir(img_path)])
-        self.lbl_names = sorted([name for name in listdir(lbl_path)])
-        
-        self.img_path = img_path
-        self.lbl_path = lbl_path
-        
-        self.scale_factor = 4
-        self.crop_size = crop_size
-        self.tensor = transforms.ToTensor()
-    
-    def __len__(self):
-        return len(self.img_names) 
-
-    def __getitem__(self, idx):
-        img = self.tensor(Image.open(join(self.img_path, self.img_names[idx]))).cpu()
-        lbl = self.tensor(Image.open(join(self.lbl_path, self.lbl_names[idx]))).cpu()
-
-        # random crop
-        params = transforms.RandomCrop(self.crop_size).get_params(img, (self.crop_size, self.crop_size))
-        img = transforms.functional.crop(img, *params)
-        lbl = transforms.functional.crop(lbl, *[self.scale_factor*p for p in params])
-
-        # random flip
-        if random.random() < 0.5:
-            img = torch.flip(img, [2])
-            lbl = torch.flip(lbl, [2])
-        
-        # random rotation
-        angle = float(90 * random.randint(0, 3))
-        img = transforms.functional.rotate(img, angle)
-        lbl = transforms.functional.rotate(lbl, angle)
-        with torch.no_grad():
-            features = self.feature_extractor(lbl.unsqueeze(0))  # Input is on the CPU
-            features = [f.squeeze(0) for f in features]
-
-        # Return the LR image, HR image, and multiscale feature list
-        return img, lbl, features
-    
-class EvalDataset(Dataset):
-    def __init__(self, img_path, lbl_path, crop_size=None):
-        self.img_names = sorted([name for name in listdir(img_path)])
-        self.lbl_names = sorted([name for name in listdir(lbl_path)])
-        self.feature_extractor = VGGFeatureExtractor()
-        self.img_path = img_path
-        self.lbl_path = lbl_path
-        
-        self.scale_factor = 4
-        self.crop_size = crop_size
-        self.tensor = transforms.ToTensor()
-    
-    def __len__(self):
-        return len(self.img_names) 
-
-    def __getitem__(self, idx):
-        img = self.tensor(Image.open(join(self.img_path, self.img_names[idx]))).cpu()
-        lbl = self.tensor(Image.open(join(self.lbl_path, self.lbl_names[idx]))).cpu()
-
-        # crop
-        if self.crop_size != None:
-            img = transforms.CenterCrop(self.crop_size)(img)
-            lbl = transforms.CenterCrop(self.scale_factor*self.crop_size)(lbl)
-
-        with torch.no_grad():
-            features = self.feature_extractor(lbl.unsqueeze(0))  # Input is on the CPU
-            features = [f.squeeze(0) for f in features]
-
-        return img, lbl, features
-
-class DIV2kDataset(TrainDataset):
-    def __init__(self):
-        super().__init__(
-            #img_path='E:\BasicSR\datasets\DIV2K\DIV2K_train_LR_bicubic\X4',
-            #lbl_path='E:\BasicSR\datasets\DIV2K\DIV2K_train_HR',
-            img_path='/home/dell/data/yq_sr3/DIV2K/DIV/DIV2K_train_LR_bicubic_test',
-            lbl_path='/home/dell/data/yq_sr3/DIV2K/DIV/DIV2K_train_HR_test',
-            crop_size=64    
-        )
-
-class RealDataset(TrainDataset):
-    def __init__(self):
-        super().__init__(
-            img_path='E:\vqvae_diffusion_yq\data\realsrdate\train\testLR',
-            lbl_path='E:\vqvae_diffusion_yq\data\realsrdate\train\HR',
-            crop_size=64
-        )
+IMG_EXT = (".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".webp")
 
 
-class Flickr2KDataset(TrainDataset):
-    def __init__(self):
-        super().__init__(
-            img_path='/home/kaist/inje/sr/data/Flickr2K/Flickr2K_LR_bicubic/X4_2',
-            lbl_path='/home/kaist/inje/sr/data/Flickr2K/Flickr2K_HR2',
-            crop_size=64
-        )
-class DIV2KTrainDataset(Dataset):
-    def __init__(self):
-        super().__init__()
-        self.div2k = DIV2kDataset()
-        self.div2k_len = len(self.div2k)
-        self.total_imgs = self.div2k_len
+def list_images(root: str) -> List[str]:
+    out = []
+    for dp, _, fns in os.walk(root):
+        out += [os.path.join(dp, f) for f in fns if f.lower().endswith(IMG_EXT)]
+    return sorted(out)
+
+
+def load_rgb(path: str) -> torch.Tensor:
+    return TF.to_tensor(Image.open(path).convert("RGB"))     # [3,H,W] in [0,1]
+
+
+def augment(*imgs: torch.Tensor):
+    """Random horizontal flip + rot90 (applied identically to every tensor)."""
+    hflip, rot = random.random() < 0.5, random.randint(0, 3)
+    out = []
+    for x in imgs:
+        if hflip:
+            x = torch.flip(x, dims=[2])
+        if rot:
+            x = torch.rot90(x, rot, dims=[1, 2])
+        out.append(x.contiguous())
+    return out
+
+
+def upsample_lr(lr: torch.Tensor, size) -> torch.Tensor:
+    """x_c↑ : bicubic interpolation to the target resolution, clipped to [0,1] (Sec. 3.1)."""
+    return F.interpolate(lr, size=size, mode="bicubic", align_corners=False).clamp(0.0, 1.0)
+
+
+# ----------------------------------------------------------------------------- #
+class SRTrainDataset(Dataset):
+    def __init__(self, hr_dirs: Sequence[str], lr_dirs: Sequence[str] = (), hr_size: int = 512, scale: int = 4,
+                 online_degradation: bool = True):
+        self.hr_size, self.scale = hr_size, scale
+        self.lr_size = hr_size // scale
+        self.hr_paths = [p for d in hr_dirs for p in list_images(d)]
+        self.lr_paths: Optional[List[str]] = None
+        if lr_dirs:
+            self.lr_paths = [p for d in lr_dirs for p in list_images(d)]
+            assert len(self.lr_paths) == len(self.hr_paths), "offline LR/HR lists must align 1:1"
+        self.online = online_degradation and self.lr_paths is None
+        if self.online:
+            from degradation import RealESRGANKernelSampler
+            self.kernels = RealESRGANKernelSampler()
 
     def __len__(self):
-        return self.total_imgs
+        return len(self.hr_paths)
 
-    def __getitem__(self, idx):
-        return self.div2k.__getitem__(idx)
+    def __getitem__(self, idx) -> Dict[str, torch.Tensor]:
+        hr = load_rgb(self.hr_paths[idx])
+        if self.lr_paths is None:
+            # pad tiny images, random 512 crop
+            _, H, W = hr.shape
+            if H < self.hr_size or W < self.hr_size:
+                hr = F.pad(hr[None], (0, max(0, self.hr_size - W), 0, max(0, self.hr_size - H)), mode="reflect")[0]
+            _, H, W = hr.shape
+            top, left = random.randint(0, H - self.hr_size), random.randint(0, W - self.hr_size)
+            hr = augment(hr[:, top:top + self.hr_size, left:left + self.hr_size])[0]
+            sample = {"hr": hr}
+            if self.online:
+                k1, k2, sinc = self.kernels()
+                sample.update(kernel1=k1, kernel2=k2, sinc_kernel=sinc)
+            return sample
+        # offline pair: aligned random crop
+        lr = load_rgb(self.lr_paths[idx])
+        _, h, w = lr.shape
+        top, left = random.randint(0, h - self.lr_size), random.randint(0, w - self.lr_size)
+        lr = lr[:, top:top + self.lr_size, left:left + self.lr_size]
+        s = self.scale
+        hr = hr[:, top * s:(top + self.lr_size) * s, left * s:(left + self.lr_size) * s]
+        lr, hr = augment(lr, hr)
+        return {"lr": lr, "hr": hr}
 
-class RealTrainDataset(torch.utils.data.Dataset):
-    def __init__(self):
-        super().__init__()
-        self.real = RealDataset()
-        self.real_len = len(self.real)
-        self.total_imgs = self.real_len
+
+class SRPairedEvalDataset(Dataset):
+    """Paired benchmarks (DRealSR, RealSR, RealSR val split): 128x128 LR center crop -> 512x512."""
+
+    def __init__(self, lr_dir: str, hr_dir: str, lr_size: Optional[int] = 128, scale: int = 4):
+        self.lr_paths, self.hr_paths = list_images(lr_dir), list_images(hr_dir)
+        assert len(self.lr_paths) == len(self.hr_paths)
+        self.lr_size, self.scale = lr_size, scale
 
     def __len__(self):
-        return self.total_imgs
+        return len(self.lr_paths)
 
     def __getitem__(self, idx):
-        return self.real.__getitem__(idx)
+        lr, hr = load_rgb(self.lr_paths[idx]), load_rgb(self.hr_paths[idx])
+        if self.lr_size is not None:
+            lr = TF.center_crop(lr, [self.lr_size, self.lr_size])
+            hr = TF.center_crop(hr, [self.lr_size * self.scale, self.lr_size * self.scale])
+        return {"lr": lr, "hr": hr, "name": os.path.basename(self.lr_paths[idx]), "index": idx}
 
-class DF2KTrainDataset(Dataset):
-    def __init__(self):
-        super().__init__()
-        self.div2k = DIV2kDataset()
-        self.flickr2k = Flickr2KDataset()
-        self.div2k_len = len(self.div2k)
-        self.flickr2k_len = len(self.flickr2k)
-        self.total_imgs = self.div2k_len+self.flickr2k_len
-    
+
+class SRUnpairedDataset(Dataset):
+    """RealLR200 / RealLQ250: full LR image, no crop, no HR."""
+
+    def __init__(self, lr_dir: str):
+        self.lr_paths = list_images(lr_dir)
+
     def __len__(self):
-        return self.total_imgs
-    
+        return len(self.lr_paths)
+
     def __getitem__(self, idx):
-        if idx < self.div2k_len:
-            return self.div2k.__getitem__(idx)
-        else:
-            return self.flickr2k.__getitem__(idx-self.div2k_len)
-
-class DIV2KValDataset(EvalDataset):
-    def __init__(self):
-        super().__init__(
-            #img_path='E:\BasicSR\datasets\DIV2K\DIV2K_valid_LR_bicubic\X4',
-            #lbl_path='E:\BasicSR\datasets\DIV2K\DIV2K_valid_HR',
-            img_path='/home/dell/data/yq_sr3/DIV2K/DIV/DIV2K_valid_LR_bicubic/test',
-            lbl_path='/home/dell/data/yq_sr3/DIV2K/DIV/test',
-            crop_size=64
-        )
-
-class Flickr2KTestDataset(EvalDataset):
-    def __init__(self):
-        super().__init__(
-            img_path='/home/kaist/inje/sr/data/Flickr2K/Flickr2K_LR_bicubic/X4_1',
-            lbl_path='/home/kaist/inje/sr/data/Flickr2K/Flickr2K_HR1',
-            crop_size=64
-        )
-
-class RealValDataset(EvalDataset):
-    def __init__(self):
-        super().__init__(
-            img_path='E:/vqvae_diffusion_yq/data/realsrdate/test/LR4',
-            lbl_path='E:/vqvae_diffusion_yq\data/realsrdate/test/HR',
-            crop_size=64
-        )
+        return {"lr": load_rgb(self.lr_paths[idx]), "name": os.path.basename(self.lr_paths[idx]), "index": idx}

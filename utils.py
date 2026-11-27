@@ -1,51 +1,79 @@
 import os
+import random
 
+import numpy as np
 import torch
-import torch.nn as nn
 import torch.distributed as dist
-from torch.nn.parallel import DistributedDataParallel
-from torch.utils.data.distributed import DistributedSampler
 
-# Train utility functions
-class Utils():
 
-    def _gen_path(self, path):
-        last_path = path + '/last.pt'
-        old_path = path + '/old.pt'
-        return last_path, old_path
+def seed_everything(seed: int, rank: int = 0):
+    s = seed + rank
+    random.seed(s)
+    np.random.seed(s)
+    torch.manual_seed(s)
+    torch.cuda.manual_seed_all(s)
 
-    def exec_ema(self, train_net, sample_net, decay=0.9999):
-        train_net_modules = train_net.state_dict()
-        sample_net_modules = sample_net.state_dict()
 
-        for name, train_net_module in train_net_modules.items():
-            sample_net_module = sample_net_modules[name]
-            old = sample_net_module.data
-            new = train_net_module.data
-            sample_net_modules[name].data.copy_(old*decay + new*(1-decay))
+# ------------------------------ distributed ------------------------------ #
+def init_distributed():
+    """torchrun-style DDP. Returns (rank, world_size, local_rank)."""
+    if "RANK" in os.environ and "WORLD_SIZE" in os.environ:
+        dist.init_process_group(backend="nccl")
+        local_rank = int(os.environ.get("LOCAL_RANK", 0))
+        torch.cuda.set_device(local_rank)
+        return dist.get_rank(), dist.get_world_size(), local_rank
+    return 0, 1, 0
 
-        return
 
-    def get_states(self, path, mgpu=False, user_set_devices=None):
-        last_path, _ = self._gen_path(path)
-        map_location = {'cuda:%d'%user_set_devices[0]: 'cuda:%d'%user_set_devices[dist.get_rank()]} if mgpu else None
-        return torch.load(last_path, map_location=map_location)
-    
-    def define_model(self, net, ngpus_per_node, virtual_device, device, master, mgpu, addr, port):
-        if mgpu:
-            torch.distributed.init_process_group(backend='gloo', store=dist.TCPStore(addr, port, ngpus_per_node, master), world_size=ngpus_per_node, rank=virtual_device)
-            net = DistributedDataParallel(net.to(device), device_ids=device)
-        else:
-            net = net.to(device)
-        return net
-    
-    def load_model(self, net, weight, mgpu=False):
-        if mgpu:
-            net.module.load_state_dict(weight, strict=False)
-            dist.barrier()
-        else:
-            net.load_state_dict(weight, strict=False)
-        return
-    
-    def is_divisible(self, dataset, ngpus_per_node):
-        return len(dataset) % ngpus_per_node == 0
+def is_main(rank: int) -> bool:
+    return rank == 0
+
+
+def reduce_mean(x: torch.Tensor, world_size: int) -> torch.Tensor:
+    if world_size > 1:
+        x = x.clone()
+        dist.all_reduce(x, op=dist.ReduceOp.SUM)
+        x /= world_size
+    return x
+
+
+def unwrap(model):
+    return model.module if hasattr(model, "module") else model
+
+
+# ------------------------------ EMA (optional) ------------------------------ #
+@torch.no_grad()
+def ema_update(ema_model, model, decay: float):
+    for pe, p in zip(ema_model.parameters(), model.parameters()):
+        pe.mul_(decay).add_(p.detach(), alpha=1 - decay)
+
+
+# ------------------------------ checkpoints ------------------------------ #
+TRAINABLE_KEYS = ("unet", "token_head", "msib_align")
+
+
+def save_checkpoint(path, model, optimizer, iteration, cfg_dict, ema=None):
+    m = unwrap(model)
+    state = {"iter": iteration, "config": cfg_dict, "optimizer": optimizer.state_dict()}
+    for k in TRAINABLE_KEYS:
+        mod = getattr(m, k, None)
+        if mod is not None:
+            state[k] = mod.state_dict()
+    if ema is not None:
+        state["ema_unet"] = ema.state_dict()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    torch.save(state, path)
+
+
+def load_checkpoint(path, model, optimizer=None, map_location="cpu", use_ema=False):
+    state = torch.load(path, map_location=map_location)
+    m = unwrap(model)
+    for k in TRAINABLE_KEYS:
+        mod = getattr(m, k, None)
+        if mod is not None and k in state:
+            mod.load_state_dict(state[k])
+    if use_ema and "ema_unet" in state:
+        m.unet.load_state_dict(state["ema_unet"])
+    if optimizer is not None and "optimizer" in state:
+        optimizer.load_state_dict(state["optimizer"])
+    return state.get("iter", 0)

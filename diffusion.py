@@ -1,135 +1,177 @@
-from tqdm import tqdm
-from vqvae.vqvae import VQVAE
+"""
+SIB: Structured Information Bottleneck for diffusion-based SR.
+
+`SIBDiffusion` wraps all modules and implements
+  * training  : forward(hr, lr_up) -> dict of losses   (Sec. 3.1 – 3.5, Eq. 1 – 15)
+  * inference : sample(lr_up)      -> SR image in [0,1] (20-step DDIM, η=0; Sec. 4.2)
+
+Value ranges
+  hr, lr_up (API)        : [0, 1]
+  diffusion space x_0,x_c: [-1, 1]
+  VQ-VAE input           : [-1, 1]
+  VGG-19 input           : [0, 1] then ImageNet normalization (inside the extractor)
+
+Module roles (Full SIB only)
+  trainable : unet (incl. G^(s), α^(s)), token_head g_θ, msib_align P^(s)
+  frozen    : vqvae (reference codebook), vgg (LR guidance + HR targets)
+  inference : unet + vgg(LR) only — build with `with_training_branches=False`, which drops the
+              VQ reference, token head g_θ and alignment projections P^(s) (Supp. Table S1)
+"""
+from typing import List, Optional
+
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
-class VariationalNet(nn.Module):
-    def __init__(self, in_channels=3, out_channels=3, vqvae_model_path='vqvae_model.pth'):
-        super(VariationalNet, self).__init__()
-        # Load the pretrained VQVAE model
-        self.vqvae = VQVAE.load_trained_vqvae(vqvae_model_path)
-        self.vqvae.eval()  # Set evaluation mode
-
-    def forward(self, x):
-        # Run a forward pass through VQVAE
-        with torch.no_grad():
-            output = self.vqvae(x)  # Get all outputs
-            x_recon = output[1]  # Use the second return value (reconstructed image)
-        return x_recon
+from config import SIBConfig
+from losses import diffusion_loss, symmetric_kl_token_loss, token_weight
+from model.msib import MSIBAlignment, VGG19FeatureExtractor
+from model.token_head import TokenHead
+from model.unet import SIBUNet
+from vqvae.vqvae import VQVAE
 
 
-class GaussianDiffusion(nn.Module):
-    def __init__(self, model, steps, sample_steps):
+def to_pm1(x01: torch.Tensor) -> torch.Tensor:
+    return x01 * 2.0 - 1.0
+
+
+def to_01(xpm1: torch.Tensor) -> torch.Tensor:
+    return (xpm1 + 1.0) * 0.5
+
+
+class SIBDiffusion(nn.Module):
+    def __init__(self, cfg: SIBConfig, with_training_branches: bool = True,
+                 vqvae_ckpt: Optional[str] = None, load_vq: bool = True):
+        """
+        with_training_branches : True  → training graph (all branches, 18.80M trainable in the paper)
+                                 False → inference graph (U-Net + LR-VGG, 19.31M in the paper)
+        vqvae_ckpt / load_vq   : frozen VQ-VAE weights (load_vq=False → random codebook, shape checks only)
+        """
         super().__init__()
-        # register environment variables
-        self.train_steps = steps
-        self.sample_steps = sample_steps
-        self.model = model
-        self.variational_net = VariationalNet(in_channels=3, out_channels=3, vqvae_model_path='vqvae_model.pth')
-        # register computation variables for training
-        betas = torch.linspace(start=1e-4, end=0.005, steps=self.train_steps)
-        alphas = 1. - betas
-        self.register_buffer("alphas_bar", torch.cumprod(alphas, dim=0))
-        
-        # register computation variables for sampling
-        sample_betas = torch.linspace(start=1e-4, end=0.1, steps=self.sample_steps)
-        sample_alphas = 1. - sample_betas
-        self.register_buffer("sample_alphas_bar", torch.cumprod(sample_alphas, dim=0))
-        self.register_buffer("sample_one_over_sqrt_alphas", torch.sqrt(1. / sample_alphas))
-        self.register_buffer("sample_betas_over_sqrt_one_minus_alphas_bar", sample_betas / torch.sqrt(1. - self.sample_alphas_bar))
-        self.register_buffer("sample_sigmas", torch.sqrt(sample_betas))
+        self.cfg = cfg
+        self.with_training_branches = with_training_branches
+        dcfg, ucfg = cfg.diffusion, cfg.unet
 
-    def _extract(self, values, times, dimension_num):
-        B, *_ = times.shape
-        values = values.to(times.device)
-        selected_values = torch.gather(values, dim=0, index=times)
-        return selected_values.reshape((B, *[1 for _ in range(dimension_num-1)])) # to broadcast coefficients
+        # ---------------- denoiser + MSIB fusion path (G^(s), α^(s)) ----------------
+        self.unet = SIBUNet(
+            in_channels=ucfg.in_channels, out_channels=ucfg.out_channels, channels=ucfg.channels,
+            enc_convs=ucfg.enc_convs, dec_convs=ucfg.dec_convs, dropouts=ucfg.dropouts,
+            time_base_dim=ucfg.time_base_dim, time_emb_dim=ucfg.time_emb_dim,
+            guide_channels=cfg.msib.vgg_channels,
+        )
+        # ---------------- frozen VGG-19 (LR guidance; HR targets during training) ----------------
+        self.vgg = VGG19FeatureExtractor(cfg.msib.vgg_layers, cfg.msib.vgg_weights)
 
-    def _compute_mutual_information(self, x_t, x_c, features, gamma, epsilon_o):
-        # x_c: low-resolution image (LR)
-        # x_t: noisy image
-        x_t_recon = self.variational_net(x_t)  # image reconstructed by VQVAE
+        # ---------------- training-only branches ----------------
+        if with_training_branches:
+            self.msib_align = MSIBAlignment(self.unet.fused_channels, cfg.msib.vgg_channels)      # P^(s)
+            path = vqvae_ckpt if vqvae_ckpt is not None else (cfg.vq.ckpt_path if load_vq else None)
+            self.vqvae = VQVAE.load_frozen(cfg.vq, path)                                         # q_VQ
+            self.token_head = TokenHead(self.unet.bottleneck_channels, cfg.vq.num_embeddings)    # g_θ
+        else:
+            self.msib_align, self.vqvae, self.token_head = None, None, None
 
+        # ---------------- noise schedule (Eq. 1): γ_t = ᾱ_t ----------------
+        betas = torch.linspace(dcfg.beta_start, dcfg.beta_end, dcfg.num_train_timesteps, dtype=torch.float64)
+        alphas_bar = torch.cumprod(1.0 - betas, dim=0)
+        self.register_buffer("betas", betas.float(), persistent=False)
+        self.register_buffer("gammas", alphas_bar.float(), persistent=False)   # γ_t, t = 0..T-1
+        self.T = dcfg.num_train_timesteps
 
-        p_y_given_x_recon = torch.sigmoid(self.model(torch.cat((x_t_recon, x_c), dim=1), torch.sqrt(gamma), features))
-        #q_y_given_x = torch.sigmoid(self.variational_net(x_t))
-        p_y_given_x = torch.sigmoid(epsilon_o)
+    # ------------------------------------------------------------------ #
+    def trainable_parameters(self):
+        mods = [self.unet, self.token_head, self.msib_align]
+        return [p for m in mods if m is not None for p in m.parameters() if p.requires_grad]
 
-        # Add numerical stability handling
-        p_y_given_x = torch.clamp(p_y_given_x, min=1e-7, max=1.0)
-        q_y_given_x = torch.clamp(p_y_given_x_recon, min=1e-7, max=1.0)
+    def inference_modules(self):
+        """Modules active at inference (for param counting): U-Net (incl. G, α) + LR-VGG prefix."""
+        return [self.unet, self.vgg]
 
-        # Calculate mutual information and ensure it is nonnegative
-        mutual_info = p_y_given_x * (torch.log(p_y_given_x) - torch.log(q_y_given_x))
-        mutual_info = torch.clamp(mutual_info, min=0.0)  # Clamp to nonnegative values
-        return mutual_info.mean()
+    @staticmethod
+    def _bcast(v: torch.Tensor, ref: torch.Tensor) -> torch.Tensor:
+        return v.view(-1, *([1] * (ref.dim() - 1)))
 
-    def sample(self, x_T, x_c):
-        # Algorithm 2
-        # x_T: initial random noise (same size as the HR image)
-        # x_c: low-resolution image (LR) upsampled to match the size of x_T
+    def q_sample(self, x0: torch.Tensor, t: torch.Tensor, noise: torch.Tensor):
+        """x_t = sqrt(γ_t) x_0 + sqrt(1-γ_t) ε   (Eq. 1)."""
+        g = self._bcast(self.gammas[t], x0)
+        return g.sqrt() * x0 + (1.0 - g).sqrt() * noise
+
+    @torch.no_grad()
+    def lr_guidance(self, lr_up01: torch.Tensor) -> List[torch.Tensor]:
+        """f_guide^(s) = Φ_VGG(x_c↑)  (Eq. 9). Computed once per image; cached across DDIM steps."""
+        return self.vgg(lr_up01)
+
+    # ------------------------------------------------------------------ #
+    # training
+    # ------------------------------------------------------------------ #
+    def forward(self, hr01: torch.Tensor, lr_up01: torch.Tensor, t: Optional[torch.Tensor] = None) -> dict:
+        """
+        hr01    : clean HR x_0 in [0,1]                    [B,3,512,512]
+        lr_up01 : bicubic-upsampled LR x_c↑ in [0,1]        [B,3,512,512]
+        returns : {'loss', 'diff', 'align', 'feat'}
+        """
+        if not self.with_training_branches:
+            raise RuntimeError("built for inference (with_training_branches=False); use sample()")
+        B = hr01.shape[0]
+        x0, xc = to_pm1(hr01), to_pm1(lr_up01)
+        if t is None:
+            t = torch.randint(0, self.T, (B,), device=hr01.device)      # independent uniform t per sample
+        noise = torch.randn_like(x0)
+        x_t = self.q_sample(x0, t, noise)
+
+        out = self.unet(x_t, xc, t, self.lr_guidance(lr_up01))
+
+        # ---- L_diff (Eq. 14) ----
+        l_diff = diffusion_loss(out["eps"], noise)
+
+        # ---- L_align: structural-token distribution alignment (Sec. 3.3, Eq. 5–8) ----
+        # distances, logits, log-probs and KL in FP32 with stable log-softmax (Supp. Sec. 1.1)
+        with torch.autocast(device_type=x0.device.type, enabled=False):
+            with torch.no_grad():
+                _, log_q, _ = self.vqvae.soft_targets(x0.float(), tau=self.cfg.token.tau_q)   # [B,K,32,32]
+            logits = self.token_head(out["h_t"].float(), log_q.shape[-2:])
+            lam_t = token_weight(self.gammas[t], self.cfg.token.lam)
+            l_align = symmetric_kl_token_loss(logits, log_q, lam_t)
+
+        # ---- L_feat: MSIB feature alignment (Sec. 3.4, Eq. 10 & 13) ----
         with torch.no_grad():
-            x_c, features = x_c
-            x_c = self._norm(x_c)
-            B, *_ = x_T.shape
-            dimension_num = len(x_T.shape)
+            hr_targets = self.vgg(hr01)                                         # y^(s) = Φ_VGG(x_0)
+        l_feat = self.msib_align(out["fused"], hr_targets)
 
-            x_t = x_T
-            for step in tqdm(reversed(range(self.sample_steps)), total=self.sample_steps, desc=f'[Img.]', leave=False):
-                time = step * x_t.new_ones((B,), dtype=torch.int64)
-                gamma = self._extract(self.sample_alphas_bar, time, dimension_num)
-                epsilon = self.model(torch.cat((x_t, x_c), dim=1), torch.sqrt(gamma), features)
+        loss = l_diff + l_align + self.cfg.msib.eta * l_feat                   # Eq. 15
+        return {"loss": loss, "diff": l_diff.detach(), "align": l_align.detach(), "feat": l_feat.detach()}
 
-                one_over_sqrt_alpha = self._extract(self.sample_one_over_sqrt_alphas, time, dimension_num)
-                beta_over_sqrt_one_minus_alpha_bar = self._extract(self.sample_betas_over_sqrt_one_minus_alphas_bar,
-                                                                   time, dimension_num)
-                sigma = self._extract(self.sample_sigmas, time, dimension_num)
-                z = torch.randn_like(x_t, device=x_t.device) if step > 0 else 0
-                # get x_{t-1} from x_{t} and set to new x_{t}
-                x_t = one_over_sqrt_alpha * (x_t - beta_over_sqrt_one_minus_alpha_bar * epsilon) + sigma * z
+    # ------------------------------------------------------------------ #
+    # inference: deterministic DDIM, 20 steps, η=0, no CFG
+    # ------------------------------------------------------------------ #
+    def ddim_timesteps(self, num_steps: Optional[int] = None) -> List[int]:
+        """[999, 949, …, 49] for T=1000 and 20 steps (zero-based, Supp. Sec. 1)."""
+        n = num_steps or self.cfg.diffusion.num_sample_steps
+        stride = self.T // n
+        return list(range(self.T - 1, -1, -stride))[:n]
 
-            x_0 = x_t
-            del epsilon, z
-            torch.cuda.empty_cache()  # Clear unused GPU memory
-            return self._denorm(torch.clip(x_0, -1, 1))
-    
-    def forward(self, x_0, x_c):
-        # Algorithm 1
-        # x_0: high-resolution label image (HR ground truth)
-        # x_c: low-resolution image (LR) upsampled to match the size of x_0
-        B, *_ = x_0.shape
-        dimension_num = len(x_0.shape)
-        x_c, features = x_c
-        x_0 = self._norm(x_0)
-        x_c = self._norm(x_c)
-
-        
-        time = torch.randint(low=1, high=self.train_steps, size=(B, ), device=x_0.device)
-        
-        gamma_high = self._extract(self.alphas_bar, time-1, dimension_num)
-        gamma_low = self._extract(self.alphas_bar, time, dimension_num)
-
-        gamma = (gamma_high-gamma_low) * torch.rand_like(gamma_high, device=gamma_high.device) + gamma_low
-
-        epsilon = torch.randn_like(x_0, device=x_0.device)
-
-        x_t =  torch.sqrt(gamma) * x_0 + torch.sqrt(1-gamma) * epsilon
-        epsilon_o = self.model(torch.cat((x_t, x_c), dim=1), torch.sqrt(gamma), features)
-        loss = F.mse_loss(epsilon_o, epsilon, reduction='mean')
-        
-        mutual_info_loss = self._compute_mutual_information(x_t, x_c, features, gamma, epsilon_o)
-
-        # Final loss: noise loss plus mutual information loss
-        return loss + mutual_info_loss
-    
-    def _norm(self, img):
-        return (img - 0.5) * 2.0
-    
-    def _denorm(self, img):
-        return img / 2.0 + 0.5
-    
-
-
-
-
+    @torch.no_grad()
+    def sample(self, lr_up01: torch.Tensor, num_steps: Optional[int] = None,
+               x_T: Optional[torch.Tensor] = None, generator: Optional[torch.Generator] = None) -> torch.Tensor:
+        """
+        lr_up01 : bicubic-upsampled LR in [0,1]  — the only image input at inference.
+        x_T     : optional initial noise (paper: image i uses seed 42+i).
+        returns : SR image mapped and clipped to [0,1].
+        No intermediate-sample clipping, no dynamic thresholding, no CFG (Supp. Table S1).
+        """
+        xc = to_pm1(lr_up01)
+        guides = self.lr_guidance(lr_up01)                      # cached once
+        x = x_T if x_T is not None else torch.randn(xc.shape, generator=generator, device=xc.device)
+        ts = self.ddim_timesteps(num_steps)
+        eta = self.cfg.diffusion.ddim_eta
+        for i, t in enumerate(ts):
+            tt = torch.full((x.shape[0],), t, device=x.device, dtype=torch.long)
+            eps = self.unet(x, xc, tt, guides)["eps"]
+            g_t = self.gammas[t]
+            g_prev = self.gammas[ts[i + 1]] if i + 1 < len(ts) else torch.ones_like(g_t)   # final → clean endpoint
+            x0_pred = (x - (1 - g_t).sqrt() * eps) / g_t.sqrt()
+            sigma = eta * ((1 - g_prev) / (1 - g_t) * (1 - g_t / g_prev)).sqrt()
+            dir_xt = (1 - g_prev - sigma ** 2).clamp_min(0).sqrt() * eps
+            x = g_prev.sqrt() * x0_pred + dir_xt
+            if eta > 0 and i + 1 < len(ts):
+                x = x + sigma * torch.randn(x.shape, generator=generator, device=x.device)
+        return to_01(x).clamp(0.0, 1.0)

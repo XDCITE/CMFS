@@ -1,69 +1,75 @@
+"""
+VQ-VAE used as the frozen discrete structural prior of SIB (paper Sec. 3.2 and 4.2).
+
+    conv encoder -> 1x1 pre-quantization projection -> EMA vector quantizer -> conv decoder
+    K = 1024, d = 256, 512x512 image -> 32x32x256 latent, objective = L1 recon + 0.5·commitment, EMA decay 0.9.
+    Pretrained on OpenImages, adapted on DIV2K + Flickr2K HR, then frozen.
+
+Image range convention: input/output in [-1, 1].
+"""
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
 from .encoder import CNN_Encoder
 from .decoder import CNN_Decoder
 from .vector_quantizer import CNN_VectorQuantizer
-import torch
-import torch.nn.functional as F
-import torch.nn as nn
 
 
 class VQVAE(nn.Module):
-    def __init__(self, num_hiddens, num_residual_layers, num_residual_hiddens,
-                 num_embeddings, embedding_dim, data_variance, commitment_cost=0.5):
+    def __init__(self, num_hiddens=128, num_residual_layers=4, num_residual_hiddens=64,
+                 num_embeddings=1024, embedding_dim=256, commitment_cost=0.5,
+                 ema_decay=0.9, ema_epsilon=1e-5, num_downsamples=4):
         super().__init__()
-        self.embedding_dim = embedding_dim
         self.num_embeddings = num_embeddings
-        self.data_variance = data_variance
+        self.embedding_dim = embedding_dim
+        self.downsample_factor = 2 ** num_downsamples
 
-        self.encoder = CNN_Encoder(3, num_hiddens,
-                                num_residual_layers,
-                                num_residual_hiddens)
-        self._pre_vq_conv = nn.Conv2d(in_channels=num_hiddens,
-                                      out_channels=embedding_dim,
-                                      kernel_size=1,
-                                      stride=1)
-        self.vq_layer = CNN_VectorQuantizer(embedding_dim, num_embeddings + 1, commitment_cost,decay =0.9, epsilon=1e-5)
-        self.decoder = CNN_Decoder(embedding_dim,
-                                num_hiddens,
-                                num_residual_layers,
-                                num_residual_hiddens)
-
-    def forward(self, x):
-        z = self.encoder(x)
-        #print(f"Encoder output: {z.isnan().any()}")  # Check the encoder output
-        z = self._pre_vq_conv(z)
-        #print(f"Pre VQ Conv output: {z.isnan().any()}")  # Check the pre-quantization convolution output
-        if not self.training:
-            e, enco = self.vq_layer(z)
-            x_recon = self.decoder(e)
-            x_recon = torch.tanh(x_recon)
-            #x_recon = x_recon * 0.5
-            #print(f"encoding_indices shape: {enco.shape}")  # Debug the shape
-            return e, x_recon, enco
-
-        e, e_q_loss = self.vq_layer(z)
-        x_recon = self.decoder(e)
-
-        if x_recon.shape != x.shape:
-            x_recon = F.interpolate(x_recon, size=x.shape[2:], mode='bilinear', align_corners=False)
-
-
-        recon_loss = F.l1_loss(x_recon, x) / self.data_variance
-        total_loss = e_q_loss + recon_loss
-
-        # Return the total loss and reconstructed image for visualization
-        return total_loss, x_recon
-
+        self.encoder = CNN_Encoder(3, num_hiddens, num_residual_layers, num_residual_hiddens, num_downsamples)
+        self.pre_vq_conv = nn.Conv2d(num_hiddens, embedding_dim, kernel_size=1)
+        self.vq_layer = CNN_VectorQuantizer(embedding_dim, num_embeddings, commitment_cost, ema_decay, ema_epsilon)
+        self.decoder = CNN_Decoder(embedding_dim, num_hiddens, num_residual_layers, num_residual_hiddens, num_downsamples)
 
     @classmethod
-    def load_trained_vqvae(cls, model_path):
-        # Initialize the model
-        vqvae_model = VQVAE(num_hiddens=128, num_residual_layers=6, num_residual_hiddens=128,
-                        num_embeddings=512, embedding_dim=128, data_variance=1.0).cuda()  # Use the same parameters as training
+    def from_config(cls, vq_cfg):
+        return cls(num_hiddens=vq_cfg.num_hiddens, num_residual_layers=vq_cfg.num_residual_layers,
+                   num_residual_hiddens=vq_cfg.num_residual_hiddens, num_embeddings=vq_cfg.num_embeddings,
+                   embedding_dim=vq_cfg.embedding_dim, commitment_cost=vq_cfg.commitment_cost,
+                   ema_decay=vq_cfg.ema_decay, ema_epsilon=vq_cfg.ema_epsilon,
+                   num_downsamples=vq_cfg.num_downsamples)
 
-        # Load the weights and remove the prefix
-        state_dict = torch.load(model_path)
-        new_state_dict = {k.replace("module.", ""): v for k, v in state_dict.items()}
-        vqvae_model.load_state_dict(new_state_dict)
+    # ------------------------------------------------------------------ #
+    def encode(self, x: torch.Tensor) -> torch.Tensor:
+        """z_e = E_VQ(x)  (Eq. 2), [B, d, H/16, W/16]."""
+        return self.pre_vq_conv(self.encoder(x))
 
-        vqvae_model.eval()
-        return vqvae_model
+    def forward(self, x: torch.Tensor):
+        """VQ-VAE training step (Stage 0): returns loss dict and reconstruction."""
+        z_e = self.encode(x)
+        z_q, commit_loss, indices = self.vq_layer(z_e)
+        x_rec = self.decoder(z_q)
+        rec_loss = F.l1_loss(x_rec, x)
+        return {"loss": rec_loss + commit_loss, "rec": rec_loss, "commit": commit_loss}, x_rec, indices
+
+    @torch.no_grad()
+    def soft_targets(self, x: torch.Tensor, tau: float = 0.1):
+        """SIB reference: (q_VQ, log q_VQ, hard indices) for a clean HR image in [-1,1]."""
+        return self.vq_layer.soft_assign(self.encode(x), tau)
+
+    # ------------------------------------------------------------------ #
+    def freeze(self):
+        """After adaptation all reference parameters and EMA updates are frozen (Sec. 4.2)."""
+        self.vq_layer.frozen = True
+        for p in self.parameters():
+            p.requires_grad_(False)
+        self.eval()
+        return self
+
+    @classmethod
+    def load_frozen(cls, vq_cfg, path=None, map_location="cpu"):
+        model = cls.from_config(vq_cfg)
+        if path is not None:
+            state = torch.load(path, map_location=map_location)
+            state = state.get("model", state)
+            model.load_state_dict({k.replace("module.", ""): v for k, v in state.items()})
+        return model.freeze()
