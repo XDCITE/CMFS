@@ -1,8 +1,8 @@
-# SIBSR
+# CMFS
 
-**Structured Information Bottleneck for Diffusion-Based Image Super-Resolution**
+**Codebook-Guided Representation Learning with Multiscale Feature Alignment for Diffusion-Based Image Super-Resolution**
 
-This repository contains an implementation of SIBSR for 4× image super-resolution. It combines a conditional diffusion U-Net with a structured VQ-VAE prior and multi-scale VGG feature guidance. The implementation follows the paper's design and settings where available; some details not specified in the paper are implementation choices documented in `config.py`. Full training and evaluation have not yet been completed for this snapshot.
+This repository contains an implementation of CMFS for 4× image super-resolution. It combines a conditional diffusion U-Net with a structured VQ-VAE prior and multi-scale VGG feature guidance. The implementation follows the paper's design and settings where available; some details not specified in the paper are implementation choices documented in `config.py`. Full training and evaluation have not yet been completed for this snapshot.
 
 ## Method
 
