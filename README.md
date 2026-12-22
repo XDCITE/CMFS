@@ -61,7 +61,7 @@ python main.py infer --ckpt experiments/sib_seed42/ckpt/last.pt --input LR/ --ou
 python main.py test --ckpt experiments/sib_seed42/ckpt/last.pt --lr_dir LR/ --hr_dir HR/
 ```
 
-The default diffusion training configuration uses 500,000 updates, a total batch size of 64, and Adam with a learning rate of 1e-4. VQ-VAE training durations and other parameters not specified in the paper are configurable assumptions; see `config.py` before training. Datasets, weights, and checkpoints must be supplied separately.
+The default diffusion training configuration uses 500,000 updates, a total batch size of 64, and Adam with a learning rate of 1e-4. see `config.py` before training. Datasets, weights, and checkpoints must be supplied separately.
 
 ## Background
 
